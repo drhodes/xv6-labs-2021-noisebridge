@@ -422,13 +422,13 @@ nix-setup:
 	}
 	nix develop --command sh -c 'echo "Toolchain ready: $$(which $${TOOLPREFIX}gcc) | $$(which qemu-system-riscv64)"'
 
-nix-shell:
+nix-shell: nix-setup
 	nix develop
 
-nix-qemu:
+nix-qemu: nix-setup
 	$(NIX_RUN) $(MAKE) qemu
 
-nix-grade:
+nix-grade: nix-setup
 	$(NIX_RUN) $(MAKE) grade
 
 nix-clean: clean
