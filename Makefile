@@ -104,7 +104,6 @@ CFLAGS += -mcmodel=medany
 CFLAGS += -ffreestanding -fno-common -nostdlib -mno-relax
 CFLAGS += -I.
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
-CFLAGS += $(shell $(CC) -Wno-infinite-recursion -E -x c /dev/null >/dev/null 2>&1 && echo -Wno-infinite-recursion)
 
 ifeq ($(LAB),net)
 CFLAGS += -DNET_TESTS_PORT=$(SERVERPORT)
@@ -407,4 +406,30 @@ myapi.key:
 	fi;
 
 
-.PHONY: handin tarball tarball-pref clean grade handin-check
+.PHONY: handin tarball tarball-pref clean grade handin-check nix-setup nix-qemu nix-grade nix-shell nix-clean
+
+##
+## Noisebridge Nix environment targets (macOS & Linux)
+##
+NIX_RUN := $(if $(IN_NIX_SHELL),,nix develop --command)
+
+nix-setup:
+	@command -v nix >/dev/null 2>&1 || { \
+		echo "Installing Nix via Determinate Systems installer..."; \
+		curl -fsSL https://install.determinate.systems/nix | sh -s -- install; \
+		echo "Restart your shell, then re-run: make nix-setup"; \
+		exit 0; \
+	}
+	nix develop --command sh -c 'echo "Toolchain ready: $$(which $${TOOLPREFIX}gcc) | $$(which qemu-system-riscv64)"'
+
+nix-shell:
+	nix develop
+
+nix-qemu:
+	$(NIX_RUN) $(MAKE) qemu
+
+nix-grade:
+	$(NIX_RUN) $(MAKE) grade
+
+nix-clean: clean
+	rm -rf .direnv flake.lock
