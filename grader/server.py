@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Minimal Noisebridge 6.S081 / 6.1810 Handin & Autograder server.
+"""Noisebridge 6.S081 / 6.1810 Handin & Autograder server.
 
 Zero external dependencies (Python 3 stdlib only).
-Runs authoritative MIT grade-lab-* + gradelib.py scripts from /opt/graders/<lab>/.
+- Issues unique per-student API keys mapped to Open edX usernames via POST /api/keys/issue
+  (authenticated with X-Admin-Secret: $NBX_HANDIN_SECRET).
+- Runs authoritative MIT grade-lab-* + gradelib.py scripts from /opt/graders/<lab>/.
+- Syncs parsed Score: X/Y back to Open edX LMS via POST $LMS_GRADE_WEBHOOK.
 """
 
 from __future__ import annotations
@@ -19,6 +22,8 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,6 +33,10 @@ PORT = int(os.environ.get("HANDIN_PORT", "8090"))
 DB_PATH = Path(os.environ.get("HANDIN_DB", "/data/handin.sqlite3"))
 GRADERS_DIR = Path(os.environ.get("GRADERS_DIR", "/opt/graders"))
 GRADE_TIMEOUT = int(os.environ.get("GRADE_TIMEOUT", "120"))
+HANDIN_SECRET = os.environ.get("NBX_HANDIN_SECRET", "").strip()
+LMS_GRADE_WEBHOOK = os.environ.get("LMS_GRADE_WEBHOOK", "http://lms:8000/nbx-handin/grade").strip()
+LMS_HOST_HEADER = os.environ.get("LMS_HOST_HEADER", "nbx.proofbased.org").strip()
+DEFAULT_COURSE_ID = os.environ.get("NBX_COURSE_ID", "course-v1:NBx+NB6.1810+2026-07").strip()
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB
 LABS = ("util", "syscall", "pgtbl", "traps", "cow", "thread", "net", "lock", "fs", "mmap")
 SCORE_RE = re.compile(r"Score:\s*(\d+)\s*/\s*(\d+)")
@@ -49,6 +58,7 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS api_keys (
                 key TEXT PRIMARY KEY,
                 owner TEXT NOT NULL,
+                email TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS submissions (
@@ -59,24 +69,60 @@ def init_db() -> None:
                 score INTEGER,
                 max_score INTEGER,
                 duration_s REAL,
+                grade_synced INTEGER NOT NULL DEFAULT 0,
                 log TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
             """
         )
+        # Lightweight migrations for existing DBs
+        for sql in (
+            "ALTER TABLE api_keys ADD COLUMN email TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE submissions ADD COLUMN grade_synced INTEGER NOT NULL DEFAULT 0",
+        ):
+            try:
+                conn.execute(sql)
+            except sqlite3.OperationalError:
+                pass
+
         admin_key = os.environ.get("NBX_ADMIN_KEY", "").strip()
         if admin_key:
             conn.execute(
-                "INSERT OR IGNORE INTO api_keys (key, owner, created_at) VALUES (?, ?, ?)",
-                (admin_key, "noisebridge-admin", int(time.time())),
+                "INSERT OR IGNORE INTO api_keys (key, owner, email, created_at) VALUES (?, ?, ?, ?)",
+                (admin_key, "noisebridge-admin", "", int(time.time())),
             )
         elif conn.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0] == 0:
-            gen = secrets.token_hex(16)
+            gen = "nbx_" + secrets.token_hex(16)
             conn.execute(
-                "INSERT INTO api_keys (key, owner, created_at) VALUES (?, ?, ?)",
-                (gen, "noisebridge-cohort", int(time.time())),
+                "INSERT INTO api_keys (key, owner, email, created_at) VALUES (?, ?, ?, ?)",
+                (gen, "noisebridge-cohort", "", int(time.time())),
             )
             print(f"[handin] Generated initial cohort API key: {gen}", flush=True)
+
+
+def check_admin_secret(provided: str) -> bool:
+    if not HANDIN_SECRET or not provided:
+        return False
+    return hmac.compare_digest(HANDIN_SECRET, provided)
+
+
+def issue_student_key(username: str, email: str = "") -> tuple[str, bool]:
+    """Return (api_key, created) for the given Open edX username."""
+    with DB_LOCK, db_connect() as conn:
+        row = conn.execute(
+            "SELECT key FROM api_keys WHERE owner = ? ORDER BY created_at ASC LIMIT 1",
+            (username,),
+        ).fetchone()
+        if row:
+            if email:
+                conn.execute("UPDATE api_keys SET email = ? WHERE key = ?", (email, row["key"]))
+            return row["key"], False
+        new_key = "nbx_" + secrets.token_hex(16)
+        conn.execute(
+            "INSERT INTO api_keys (key, owner, email, created_at) VALUES (?, ?, ?, ?)",
+            (new_key, username, email, int(time.time())),
+        )
+        return new_key, True
 
 
 def lookup_owner(api_key: str) -> str | None:
@@ -164,6 +210,39 @@ def run_grader(tar_bytes: bytes, lab: str) -> tuple[str, int | None, int | None,
             return "timeout", None, None, round(time.monotonic() - start, 2), out + f"\n[handin] Timed out after {GRADE_TIMEOUT}s\n"
 
 
+def sync_grade_to_lms(username: str, lab: str, score: int, max_score: int, sub_id: int) -> dict:
+    if not HANDIN_SECRET or not LMS_GRADE_WEBHOOK:
+        return {"ok": False, "reason": "webhook not configured"}
+    payload = json.dumps({
+        "username": username,
+        "course_id": DEFAULT_COURSE_ID,
+        "lab": lab,
+        "score": score,
+        "max_score": max_score,
+        "submission_id": sub_id,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        LMS_GRADE_WEBHOOK,
+        data=payload,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Handin-Secret": HANDIN_SECRET,
+            "Host": LMS_HOST_HEADER,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        print(f"[handin] grade sync HTTP {exc.code}: {body}", flush=True)
+        return {"ok": False, "status": exc.code, "error": body[:300]}
+    except Exception as exc:
+        print(f"[handin] grade sync error: {exc}", flush=True)
+        return {"ok": False, "error": str(exc)}
+
+
 INDEX_HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -190,12 +269,12 @@ INDEX_HTML = """<!doctype html>
 </head>
 <body>
   <h1>NBx 6.S081 / 6.1810 Handin &amp; Autograder</h1>
-  <p>Authoritative MIT <code>make grade</code> runner on <code>gpu2.noise-school</code>. Overlay graders come from <code>github.com/drhodes/xv6-labs-2021-noisebridge</code> (<code>noisebridge</code> branch).</p>
+  <p>Authoritative MIT <code>make grade</code> runner with per-student Open edX API keys and automatic Progress score sync.</p>
 
   <div class="card">
     <h3 style="margin-top:0;">Submit Lab Tarball</h3>
-    <label for="key">API Key (<code>myapi.key</code>)</label>
-    <input id="key" type="password" placeholder="Paste your NBx API key"/>
+    <label for="key">Your Personal API Key (find it on the Lab 1 page inside Open edX)</label>
+    <input id="key" type="password" placeholder="nbx_..."/>
     <label for="lab">Lab</label>
     <select id="lab">
       <option value="util">util (Lab 1)</option>
@@ -209,7 +288,7 @@ INDEX_HTML = """<!doctype html>
       <option value="fs">fs (Lab 9)</option>
       <option value="mmap">mmap (Lab 10)</option>
     </select>
-    <label for="file">Lab archive (<code>.tar.gz</code> from <code>make tarball</code> or <code>git archive</code>)</label>
+    <label for="file">Lab archive (<code>.tar.gz</code> from <code>git archive</code> or <code>make tarball</code>)</label>
     <input id="file" type="file" accept=".tar.gz,.tgz,.tar"/>
     <button id="submit">Upload &amp; Run make grade</button>
     <pre id="out" style="display:none; margin-top:14px;"></pre>
@@ -218,7 +297,7 @@ INDEX_HTML = """<!doctype html>
   <div class="card">
     <h3 style="margin-top:0;">CLI Equivalent (<code>make handin</code>)</h3>
     <pre>git archive --format=tar.gz --output=/tmp/lab.tar.gz HEAD
-curl -X POST "http://gpu2.noise-school:8090/api/handin?lab=util" \\
+curl -X POST "https://nbx.proofbased.org/nbx-handin/api/handin?lab=util" \\
   -H "X-API-Key: $(cat myapi.key)" \\
   --data-binary @/tmp/lab.tar.gz</pre>
   </div>
@@ -226,18 +305,20 @@ curl -X POST "http://gpu2.noise-school:8090/api/handin?lab=util" \\
   <div class="card">
     <h3 style="margin-top:0;">Recent Submissions</h3>
     <table>
-      <thead><tr><th>ID</th><th>Owner</th><th>Lab</th><th>Score</th><th>Status</th><th>Time</th></tr></thead>
+      <thead><tr><th>ID</th><th>Student</th><th>Lab</th><th>Score</th><th>Synced</th><th>Status</th><th>Time</th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
   </div>
 
 <script>
+const apiBase = location.pathname.replace(/\/$/, '') + '/api';
 async function refresh() {
-  const res = await fetch('/api/submissions');
+  const res = await fetch(apiBase + '/submissions');
   const data = await res.json();
   document.getElementById('rows').innerHTML = data.submissions.map(s =>
     `<tr><td>#${s.id}</td><td>${s.owner}</td><td><code>${s.lab}</code></td>` +
     `<td>${s.score === null ? '-' : s.score + '/' + s.max_score}</td>` +
+    `<td>${s.grade_synced ? '✓' : '–'}</td>` +
     `<td><span class="pill ${s.status}">${s.status}</span></td><td>${s.duration_s}s</td></tr>`
   ).join('');
 }
@@ -249,11 +330,12 @@ document.getElementById('submit').addEventListener('click', async () => {
   if (!key || !f) { out.style.display='block'; out.textContent='Provide both API key and .tar.gz file.'; return; }
   out.style.display='block'; out.textContent='Running make grade in sandbox...';
   const buf = await f.arrayBuffer();
-  const res = await fetch(`/api/handin?lab=${encodeURIComponent(lab)}`, {
+  const res = await fetch(`${apiBase}/handin?lab=${encodeURIComponent(lab)}`, {
     method: 'POST', headers: { 'X-API-Key': key }, body: buf
   });
   const data = await res.json();
-  out.textContent = `Status: ${data.status} | Score: ${data.score ?? '-'}/${data.max_score ?? '-'} (${data.duration_s ?? 0}s)\n\n${data.log || data.error || ''}`;
+  const syncMsg = data.grade_sync ? (data.grade_sync.ok ? 'synced to Open edX!' : 'sync failed: ' + JSON.stringify(data.grade_sync)) : '-';
+  out.textContent = `Student: ${data.owner ?? '-'} | Status: ${data.status} | Score: ${data.score ?? '-'}/${data.max_score ?? '-'} (${data.duration_s ?? 0}s) | Progress: ${syncMsg}\n\n${data.log || data.error || ''}`;
   refresh();
 });
 refresh();
@@ -269,23 +351,30 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(raw)
 
+    def _strip_prefix(self, path: str) -> str:
+        if path.startswith("/nbx-handin"):
+            path = path[len("/nbx-handin"):] or "/"
+        return path
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
-        if parsed.path == "/health":
-            self._send_json(HTTPStatus.OK, {"ok": True, "labs": list(LABS)})
+        path = self._strip_prefix(parsed.path)
+        if path == "/health":
+            self._send_json(HTTPStatus.OK, {"ok": True, "labs": list(LABS), "webhook_configured": bool(HANDIN_SECRET)})
             return
-        if parsed.path == "/api/submissions":
+        if path == "/api/submissions":
             with DB_LOCK, db_connect() as conn:
                 rows = conn.execute(
-                    "SELECT id, owner, lab, status, score, max_score, duration_s, created_at "
+                    "SELECT id, owner, lab, status, score, max_score, duration_s, grade_synced, created_at "
                     "FROM submissions ORDER BY id DESC LIMIT 50"
                 ).fetchall()
             self._send_json(HTTPStatus.OK, {"submissions": [dict(r) for r in rows]})
             return
-        if parsed.path == "/":
+        if path == "/":
             raw = INDEX_HTML.encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -297,7 +386,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        if parsed.path != "/api/handin":
+        path = self._strip_prefix(parsed.path)
+
+        if path == "/api/keys/issue":
+            if not check_admin_secret(self.headers.get("X-Admin-Secret", "").strip()):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid X-Admin-Secret."})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body."})
+                return
+            username = str(body.get("username", "")).strip()
+            email = str(body.get("email", "")).strip()
+            if not username:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "username is required."})
+                return
+            key, created = issue_student_key(username, email)
+            self._send_json(HTTPStatus.OK, {"username": username, "api_key": key, "created": created})
+            return
+
+        if path != "/api/handin":
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             return
         qs = parse_qs(parsed.query)
@@ -318,11 +428,19 @@ class Handler(BaseHTTPRequestHandler):
         status, score, max_score, duration_s, log = run_grader(body, lab)
         with DB_LOCK, db_connect() as conn:
             cur = conn.execute(
-                "INSERT INTO submissions (owner, lab, status, score, max_score, duration_s, log, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO submissions (owner, lab, status, score, max_score, duration_s, grade_synced, log, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
                 (owner, lab, status, score, max_score, duration_s, log, int(time.time())),
             )
             sub_id = cur.lastrowid
+
+        grade_sync = None
+        if score is not None and max_score is not None:
+            grade_sync = sync_grade_to_lms(owner, lab, score, max_score, sub_id)
+            if grade_sync.get("ok"):
+                with DB_LOCK, db_connect() as conn:
+                    conn.execute("UPDATE submissions SET grade_synced = 1 WHERE id = ?", (sub_id,))
+
         self._send_json(
             HTTPStatus.OK,
             {
@@ -333,6 +451,7 @@ class Handler(BaseHTTPRequestHandler):
                 "score": score,
                 "max_score": max_score,
                 "duration_s": duration_s,
+                "grade_sync": grade_sync,
                 "log": log,
             },
         )
@@ -344,7 +463,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     init_db()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"[handin] Listening on :{PORT} (graders={GRADERS_DIR}, db={DB_PATH})", flush=True)
+    print(f"[handin] Listening on :{PORT} (graders={GRADERS_DIR}, db={DB_PATH}, webhook={LMS_GRADE_WEBHOOK})", flush=True)
     server.serve_forever()
 
 
