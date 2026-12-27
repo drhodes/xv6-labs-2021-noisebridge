@@ -22,3 +22,8 @@ xv6.out*
 submissions/
 ph
 barrier
+.direnv/
+.cache/
+compile_flags.txt
+compile_commands.json
+flake.lock
