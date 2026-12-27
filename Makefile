@@ -341,15 +341,57 @@ grade:
 ##
 
 
-WEBSUB := https://6828.scripts.mit.edu/2021/handin.py
+WEBSUB := https://nbx.proofbased.org/nbx-handin
+NBX_HANDIN_URL ?= $(WEBSUB)
 
-handin: tarball-pref myapi.key
-	@SUF=$(LAB); \
-	curl -f -F file=@lab-$$SUF-handin.tar.gz -F key=\<myapi.key $(WEBSUB)/upload \
-	    > /dev/null || { \
-		echo ; \
-		echo Submit seems to have failed.; \
-		echo Please go to $(WEBSUB)/ and upload the tarball manually.; }
+handin: submit-lab
+
+submit-lab: handin-check
+	@if [ -z "$(LAB)" ]; then \
+		echo "Error: LAB is not set (expected conf/lab.mk or LAB=<name>)."; \
+		exit 1; \
+	fi
+	@if [ -z "$$NBX_API_KEY" ] && [ ! -s myapi.key ]; then \
+		$(MAKE) --no-print-directory myapi.key || exit 1; \
+	fi
+	@KEY="$${NBX_API_KEY:-$$(tr -d '[:space:]' < myapi.key)}"; \
+	case "$$KEY" in \
+		nbx_*) ;; \
+		*) echo "Error: API key must start with 'nbx_' (delete myapi.key to re-enter)."; exit 1 ;; \
+	esac; \
+	TARBALL=$$(mktemp "$${TMPDIR:-/tmp}/xv6-lab-$(LAB)-XXXXXX.tar.gz"); \
+	RESP=$$(mktemp "$${TMPDIR:-/tmp}/xv6-resp-XXXXXX.json"); \
+	CURL_CFG=$$(mktemp "$${TMPDIR:-/tmp}/xv6-curl-XXXXXX.cfg"); \
+	trap 'rm -f "$$TARBALL" "$$RESP" "$$CURL_CFG"' EXIT INT TERM; \
+	chmod 600 "$$CURL_CFG"; \
+	printf 'header = "X-API-Key: %s"\n' "$$KEY" > "$$CURL_CFG"; \
+	git archive --format=tar.gz --output="$$TARBALL" HEAD; \
+	echo "Submitting lab '$(LAB)' (commit $$(git rev-parse --short HEAD)) to $(NBX_HANDIN_URL)..."; \
+	HTTP_CODE=$$(curl -sS -o "$$RESP" -w '%{http_code}' \
+		-X POST "$(NBX_HANDIN_URL)/api/handin?lab=$(LAB)" \
+		-K "$$CURL_CFG" \
+		--data-binary "@$$TARBALL") || { \
+		echo "Submission failed (network error). You can also upload manually at $(NBX_HANDIN_URL)/"; \
+		exit 1; \
+	}; \
+	if command -v python3 >/dev/null 2>&1; then \
+		python3 -c 'import json, sys; \
+code = int(sys.argv[1]); \
+raw = open(sys.argv[2], encoding="utf-8", errors="replace").read(); \
+try: d = json.loads(raw); \
+except Exception: print(f"HTTP {code}\n{raw}"); sys.exit(1 if code >= 400 else 0); \
+gs = d.get("grade_sync"); \
+sync = "synced to Open edX!" if (isinstance(gs, dict) and gs.get("ok")) else (f"sync issue: {gs}" if gs else "-"); \
+print(f"Student:  {d.get(\"owner\", \"-\")}"); \
+print(f"Lab:      {d.get(\"lab\", \"-\")} | Status: {d.get(\"status\", \"-\")} ({d.get(\"duration_s\", 0)}s)"); \
+print(f"Score:    {d.get(\"score\", \"-\")}/{d.get(\"max_score\", \"-\")} | Progress: {sync}"); \
+log = d.get("log") or d.get("error") or ""; \
+print(("\n" + log) if log else ""); \
+sys.exit(1 if code >= 400 or d.get("error") else 0)' "$$HTTP_CODE" "$$RESP"; \
+	else \
+		cat "$$RESP"; echo ""; \
+		test "$$HTTP_CODE" -lt 400; \
+	fi
 
 handin-check:
 	@if ! test -d .git; then \
@@ -388,25 +430,28 @@ tarball-pref: handin-check
 	rm /tmp/lab-$$SUF-diff.patch; \
 
 myapi.key:
-	@echo Get an API key for yourself by visiting $(WEBSUB)/
-	@read -p "Please enter your API key: " k; \
-	if test `echo "$$k" |tr -d '\n' |wc -c` = 32 ; then \
-		TF=`mktemp -t tmp.XXXXXX`; \
-		if test "x$$TF" != "x" ; then \
-			echo "$$k" |tr -d '\n' > $$TF; \
-			mv -f $$TF $@; \
-		else \
-			echo mktemp failed; \
-			false; \
-		fi; \
+	@echo "Get your personal NBx API key from your Lab page on https://nbx.proofbased.org"
+	@echo "(or visit $(NBX_HANDIN_URL)/)."
+	@printf "Paste your NBx API key (input hidden, saved to myapi.key with chmod 600): "; \
+	stty -echo 2>/dev/null || true; \
+	read -r k; \
+	stty echo 2>/dev/null || true; \
+	echo ""; \
+	k=$$(printf '%s' "$$k" | tr -d '[:space:]'); \
+	if printf '%s' "$$k" | grep -Eq '^nbx_[0-9a-fA-F]{32}$$'; then \
+		TF=$$(mktemp "$${TMPDIR:-/tmp}/myapi.key.XXXXXX"); \
+		chmod 600 "$$TF"; \
+		printf '%s\n' "$$k" > "$$TF"; \
+		mv -f "$$TF" $@; \
+		chmod 600 $@; \
+		echo "Saved API key to $@ (mode 600, gitignored)."; \
 	else \
-		echo Bad API key: $$k; \
-		echo An API key should be 32 characters long.; \
+		echo "Invalid API key format. Expected 'nbx_' followed by 32 hex characters."; \
 		false; \
-	fi;
+	fi
 
 
-.PHONY: handin tarball tarball-pref clean grade handin-check nix-setup nix-qemu nix-grade nix-shell nix-clean
+.PHONY: handin submit-lab tarball tarball-pref clean grade handin-check nix-setup nix-qemu nix-grade nix-shell nix-clean
 
 ##
 ## Noisebridge Nix environment targets (macOS & Linux)
