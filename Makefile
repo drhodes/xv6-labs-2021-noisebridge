@@ -360,49 +360,20 @@ submit-lab: handin-check
 		*) echo "Error: API key must start with 'nbx_' (delete myapi.key to re-enter)."; exit 1 ;; \
 	esac; \
 	TARBALL=$$(mktemp "$${TMPDIR:-/tmp}/xv6-lab-$(LAB)-XXXXXX.tar.gz"); \
-	RESP=$$(mktemp "$${TMPDIR:-/tmp}/xv6-resp-XXXXXX.json"); \
 	CURL_CFG=$$(mktemp "$${TMPDIR:-/tmp}/xv6-curl-XXXXXX.cfg"); \
-	trap 'rm -f "$$TARBALL" "$$RESP" "$$CURL_CFG"' EXIT INT TERM; \
+	trap 'rm -f "$$TARBALL" "$$CURL_CFG"' EXIT INT TERM; \
 	chmod 600 "$$CURL_CFG"; \
 	printf 'header = "X-API-Key: %s"\n' "$$KEY" > "$$CURL_CFG"; \
 	git archive --format=tar.gz --output="$$TARBALL" HEAD; \
 	echo "Submitting lab '$(LAB)' (commit $$(git rev-parse --short HEAD)) to $(NBX_HANDIN_URL)..."; \
-	HTTP_CODE=$$(curl -sS -o "$$RESP" -w '%{http_code}' \
-		-X POST "$(NBX_HANDIN_URL)/api/handin?lab=$(LAB)" \
+	curl -N -sS --fail-with-body \
+		-X POST "$(NBX_HANDIN_URL)/api/handin?lab=$(LAB)&stream=1" \
 		-K "$$CURL_CFG" \
-		--data-binary "@$$TARBALL") || { \
-		echo "Submission failed (network error). You can also upload manually at $(NBX_HANDIN_URL)/"; \
+		--data-binary "@$$TARBALL" || { \
+		echo ""; \
+		echo "Submission failed. You can also upload manually at $(NBX_HANDIN_URL)/"; \
 		exit 1; \
-	}; \
-	if command -v python3 >/dev/null 2>&1; then \
-		printf '%s\n' \
-			'import json, sys' \
-			'code = int(sys.argv[1])' \
-			'raw = open(sys.argv[2], encoding="utf-8", errors="replace").read()' \
-			'try:' \
-			'    d = json.loads(raw)' \
-			'except Exception:' \
-			'    print("HTTP %d\n%s" % (code, raw))' \
-			'    sys.exit(1 if code >= 400 else 0)' \
-			'gs = d.get("grade_sync")' \
-			'if isinstance(gs, dict) and gs.get("ok"):' \
-			'    sync = "synced to Open edX!"' \
-			'elif gs:' \
-			'    sync = "sync issue: %s" % (gs,)' \
-			'else:' \
-			'    sync = "-"' \
-			'print("Student:  %s" % d.get("owner", "-"))' \
-			'print("Lab:      %s | Status: %s (%ss)" % (d.get("lab", "-"), d.get("status", "-"), d.get("duration_s", 0)))' \
-			'print("Score:    %s/%s | Progress: %s" % (d.get("score", "-"), d.get("max_score", "-"), sync))' \
-			'log = d.get("log") or d.get("error") or ""' \
-			'if log:' \
-			'    print("\n" + log)' \
-			'sys.exit(1 if code >= 400 or d.get("error") else 0)' \
-		| python3 - "$$HTTP_CODE" "$$RESP"; \
-	else \
-		cat "$$RESP"; echo ""; \
-		test "$$HTTP_CODE" -lt 400; \
-	fi
+	}
 
 handin-check:
 	@if ! test -d .git; then \
