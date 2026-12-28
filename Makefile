@@ -375,19 +375,30 @@ submit-lab: handin-check
 		exit 1; \
 	}; \
 	if command -v python3 >/dev/null 2>&1; then \
-		python3 -c 'import json, sys; \
-code = int(sys.argv[1]); \
-raw = open(sys.argv[2], encoding="utf-8", errors="replace").read(); \
-try: d = json.loads(raw); \
-except Exception: print(f"HTTP {code}\n{raw}"); sys.exit(1 if code >= 400 else 0); \
-gs = d.get("grade_sync"); \
-sync = "synced to Open edX!" if (isinstance(gs, dict) and gs.get("ok")) else (f"sync issue: {gs}" if gs else "-"); \
-print(f"Student:  {d.get(\"owner\", \"-\")}"); \
-print(f"Lab:      {d.get(\"lab\", \"-\")} | Status: {d.get(\"status\", \"-\")} ({d.get(\"duration_s\", 0)}s)"); \
-print(f"Score:    {d.get(\"score\", \"-\")}/{d.get(\"max_score\", \"-\")} | Progress: {sync}"); \
-log = d.get("log") or d.get("error") or ""; \
-print(("\n" + log) if log else ""); \
-sys.exit(1 if code >= 400 or d.get("error") else 0)' "$$HTTP_CODE" "$$RESP"; \
+		printf '%s\n' \
+			'import json, sys' \
+			'code = int(sys.argv[1])' \
+			'raw = open(sys.argv[2], encoding="utf-8", errors="replace").read()' \
+			'try:' \
+			'    d = json.loads(raw)' \
+			'except Exception:' \
+			'    print("HTTP %d\n%s" % (code, raw))' \
+			'    sys.exit(1 if code >= 400 else 0)' \
+			'gs = d.get("grade_sync")' \
+			'if isinstance(gs, dict) and gs.get("ok"):' \
+			'    sync = "synced to Open edX!"' \
+			'elif gs:' \
+			'    sync = "sync issue: %s" % (gs,)' \
+			'else:' \
+			'    sync = "-"' \
+			'print("Student:  %s" % d.get("owner", "-"))' \
+			'print("Lab:      %s | Status: %s (%ss)" % (d.get("lab", "-"), d.get("status", "-"), d.get("duration_s", 0)))' \
+			'print("Score:    %s/%s | Progress: %s" % (d.get("score", "-"), d.get("max_score", "-"), sync))' \
+			'log = d.get("log") or d.get("error") or ""' \
+			'if log:' \
+			'    print("\n" + log)' \
+			'sys.exit(1 if code >= 400 or d.get("error") else 0)' \
+		| python3 - "$$HTTP_CODE" "$$RESP"; \
 	else \
 		cat "$$RESP"; echo ""; \
 		test "$$HTTP_CODE" -lt 400; \
